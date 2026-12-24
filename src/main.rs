@@ -176,12 +176,25 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render_page(file_name: &str, file_size: &str) -> String {
+fn generate_pin() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() ^ (d.as_secs() as u32))
+        .unwrap_or(1234);
+    let pid = std::process::id();
+    let code = 1000 + ((nanos.wrapping_mul(2654435761) ^ pid) % 9000);
+    format!("{:04}", code)
+}
+
+fn render_page(file_name: &str, file_size: &str, error_msg: Option<&str>) -> String {
     let safe_name = escape_html(file_name);
     let safe_size = escape_html(file_size);
+    let err_html = error_msg
+        .map(|m| format!(r#"<div class="err">{}</div>"#, escape_html(m)))
+        .unwrap_or_default();
     format!(
         r#"<!DOCTYPE html>
-<html lang="uk">
+<html lang="en">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -207,10 +220,22 @@ fn render_page(file_name: &str, file_size: &str) -> String {
       box-shadow: inset 0 1px 0 rgba(255,255,255,0.35), 0 24px 60px rgba(0,0,0,0.5);
     }}
     h1 {{ font-size: 20px; font-weight: 700; word-break: break-word; margin-bottom: 8px; }}
-    .meta {{ font-size: 14px; color: rgba(241,245,249,0.75); margin-bottom: 28px; }}
+    .meta {{ font-size: 14px; color: rgba(241,245,249,0.75); margin-bottom: 22px; }}
+    .code-input {{
+      width: 100%; padding: 14px 18px; border-radius: 16px;
+      background: rgba(255,255,255,0.10); border: 1px solid rgba(255,255,255,0.28);
+      color: #fff; font-size: 24px; letter-spacing: 0.35em; text-align: center;
+      outline: none; margin-bottom: 16px;
+    }}
+    .code-input::placeholder {{ color: rgba(255,255,255,0.4); letter-spacing: 0.25em; }}
+    .err {{
+      margin-bottom: 14px; padding: 10px 14px; border-radius: 12px;
+      background: rgba(239,68,68,0.25); border: 1px solid rgba(252,165,165,0.4);
+      color: #fecaca; font-size: 14px;
+    }}
     .btn {{
       display: inline-flex; align-items: center; justify-content: center;
-      width: 100%; padding: 15px 22px; border-radius: 999px;
+      width: 100%; padding: 15px 22px; border-radius: 999px; cursor: pointer;
       background: linear-gradient(135deg, rgba(56,189,248,0.88), rgba(99,102,241,0.88));
       border: 1px solid rgba(255,255,255,0.38);
       color: #fff; text-decoration: none; font-size: 16px; font-weight: 600;
@@ -220,8 +245,13 @@ fn render_page(file_name: &str, file_size: &str) -> String {
 <body>
   <div class="card">
     <h1>{safe_name}</h1>
-    <div class="meta">Розмір файлу: {safe_size}</div>
-    <a class="btn" href="/download">Завантажити файл</a>
+    <div class="meta">Size: {safe_size}</div>
+    {err_html}
+    <form action="/download" method="GET">
+      <input class="code-input" name="code" type="text" inputmode="numeric" maxlength="4"
+             placeholder="0000" required autocomplete="off" />
+      <button class="btn" type="submit">Download File</button>
+    </form>
   </div>
 </body>
 </html>"#
@@ -613,8 +643,9 @@ struct App {
     port: u16,
     is_sharing: bool,
     share_url: String,
+    pin_code: String,
     downloads: Arc<Mutex<Vec<String>>>,
-    shared_file: Arc<Mutex<Option<(PathBuf, String, String)>>>,
+    shared_file: Arc<Mutex<Option<(PathBuf, String, String, String, String)>>>,
     stop_flag: Arc<AtomicBool>,
     server_running: bool,
     overlay_dirty: bool,
@@ -729,6 +760,7 @@ impl App {
             port: 8080,
             is_sharing: false,
             share_url: String::new(),
+            pin_code: String::new(),
             downloads: Arc::new(Mutex::new(Vec::new())),
             shared_file: Arc::new(Mutex::new(None)),
             stop_flag: Arc::new(AtomicBool::new(false)),
@@ -892,9 +924,11 @@ impl App {
 
     fn start_server(&mut self) {
         let Some(file_path) = self.selected_file.clone() else { return };
-        let html_page = render_page(&self.file_name, &self.file_size_str);
+        let pin = generate_pin();
+        self.pin_code = pin.clone();
+        let html_page = render_page(&self.file_name, &self.file_size_str, None);
         if let Ok(mut sf) = self.shared_file.lock() {
-            *sf = Some((file_path, self.file_name.clone(), html_page));
+            *sf = Some((file_path, self.file_name.clone(), self.file_size_str.clone(), html_page, pin));
         }
         if let Ok(mut list) = self.downloads.lock() {
             list.clear();
@@ -945,7 +979,7 @@ impl App {
                             continue;
                         }
                         let current = shared_file.lock().ok().and_then(|g| g.clone());
-                        let Some((path, fname, html)) = current else {
+                        let Some((path, fname, fsize, html, pin)) = current else {
                             let _ = request.respond(Response::empty(404));
                             continue;
                         };
@@ -953,46 +987,69 @@ impl App {
                         let parallel = multi_thread.load(Ordering::Relaxed);
                         let downloads_c = downloads.clone();
 
-                        let handle = move || match request.url() {
-                            "/download" => match File::open(&path) {
-                                Ok(file) => {
-                                    let file_len = file.metadata().ok().map(|m| m.len());
-                                    let reader = std::io::BufReader::with_capacity(buf_bytes, file);
-                                    let mut headers = Vec::new();
-                                    let disp = format!(
-                                        "attachment; filename=\"{}\"",
-                                        fname.replace('"', "")
-                                    );
-                                    if let Ok(h) = Header::from_bytes(
-                                        &b"Content-Disposition"[..],
-                                        disp.as_bytes(),
-                                    ) {
-                                        headers.push(h);
-                                    }
+                        let handle = move || {
+                            let url = request.url().to_string();
+                            if url.starts_with("/download") {
+                                let provided_code = url
+                                    .split('?')
+                                    .nth(1)
+                                    .and_then(|q| {
+                                        q.split('&')
+                                            .find_map(|pair| pair.strip_prefix("code="))
+                                    })
+                                    .unwrap_or("");
+                                if provided_code != pin {
+                                    let err_page = render_page(&fname, &fsize, Some("Invalid confirmation code. Please check the app."));
+                                    let mut response = Response::from_string(err_page)
+                                        .with_status_code(tiny_http::StatusCode(403));
                                     if let Ok(h) = Header::from_bytes(
                                         &b"Content-Type"[..],
-                                        &b"application/octet-stream"[..],
+                                        &b"text/html; charset=utf-8"[..],
                                     ) {
-                                        headers.push(h);
+                                        response.add_header(h);
                                     }
-                                    let response = Response::new(
-                                        tiny_http::StatusCode(200),
-                                        headers,
-                                        reader,
-                                        file_len.map(|l| l as usize),
-                                        None,
-                                    );
-                                    if request.respond(response).is_ok() {
-                                        if let Ok(mut list) = downloads_c.lock() {
-                                            list.push(client);
+                                    let _ = request.respond(response);
+                                    return;
+                                }
+                                match File::open(&path) {
+                                    Ok(file) => {
+                                        let file_len = file.metadata().ok().map(|m| m.len());
+                                        let reader = std::io::BufReader::with_capacity(buf_bytes, file);
+                                        let mut headers = Vec::new();
+                                        let disp = format!(
+                                            "attachment; filename=\"{}\"",
+                                            fname.replace('"', "")
+                                        );
+                                        if let Ok(h) = Header::from_bytes(
+                                            &b"Content-Disposition"[..],
+                                            disp.as_bytes(),
+                                        ) {
+                                            headers.push(h);
+                                        }
+                                        if let Ok(h) = Header::from_bytes(
+                                            &b"Content-Type"[..],
+                                            &b"application/octet-stream"[..],
+                                        ) {
+                                            headers.push(h);
+                                        }
+                                        let response = Response::new(
+                                            tiny_http::StatusCode(200),
+                                            headers,
+                                            reader,
+                                            file_len.map(|l| l as usize),
+                                            None,
+                                        );
+                                        if request.respond(response).is_ok() {
+                                            if let Ok(mut list) = downloads_c.lock() {
+                                                list.push(client);
+                                            }
                                         }
                                     }
+                                    Err(_) => {
+                                        let _ = request.respond(Response::empty(500));
+                                    }
                                 }
-                                Err(_) => {
-                                    let _ = request.respond(Response::empty(500));
-                                }
-                            },
-                            _ => {
+                            } else {
                                 let mut response = Response::from_string(html);
                                 if let Ok(h) = Header::from_bytes(
                                     &b"Content-Type"[..],
@@ -1343,6 +1400,17 @@ impl App {
                     &mut buf, w, h, &font, dev_title, 20.0 * scale,
                     dev_cx, (lay.devices_card.y + 20.0) * scale, [255, 255, 255, 255],
                 );
+                if self.is_sharing && !self.pin_code.is_empty() {
+                    let pin_lbl = match self.lang {
+                        1 => format!("PIN code:  {}", self.pin_code),
+                        2 => format!("Код подтверждения:  {}", self.pin_code),
+                        _ => format!("Код підтвердження:  {}", self.pin_code),
+                    };
+                    draw_text_centered(
+                        &mut buf, w, h, &font, &pin_lbl, 19.0 * scale,
+                        dev_cx, (lay.devices_card.y + 54.0) * scale, [125, 211, 252, 255],
+                    );
+                }
 
                 if devices.is_empty() {
                     let empty_lbl = match self.lang {
@@ -1352,12 +1420,12 @@ impl App {
                     };
                     draw_text_centered(
                         &mut buf, w, h, &font, empty_lbl, 17.0 * scale,
-                        dev_cx, (lay.devices_card.y + lay.devices_card.height * 0.5 - 8.0) * scale,
+                        dev_cx, (lay.devices_card.y + lay.devices_card.height * 0.5 + 14.0) * scale,
                         [210, 226, 242, 210],
                     );
                 } else {
-                    for (i, d) in devices.iter().rev().take(6).enumerate() {
-                        let y = (lay.devices_card.y + 66.0 + i as f32 * 34.0) * scale;
+                    for (i, d) in devices.iter().rev().take(5).enumerate() {
+                        let y = (lay.devices_card.y + 94.0 + i as f32 * 34.0) * scale;
                         let line = format!("• {}", d);
                         draw_text_centered(
                             &mut buf, w, h, &font, &line, 17.0 * scale,
